@@ -619,6 +619,123 @@ def admin_incidents_phishing(
 
 
 # ---------------------------------------------------------------------------
+# GET /api/admin/incidents/{incident_id}/related  —  Attack Graph "Related
+# Attacks": other incidents in the SAME org sharing a chain_id or an
+# overlapping ioc_hash. Never crosses org boundaries — the target incident
+# is fetched org-scoped first (404s rather than leaking existence of a
+# row in another org), and every subsequent query is also org-scoped.
+# ---------------------------------------------------------------------------
+
+@router.get("/admin/incidents/{incident_id}/related")
+def admin_incident_related(incident_id: int, user=Depends(verify_supabase_jwt)):
+    ctx = _require_admin(user)
+    try:
+        base_res = (
+            _sb()
+            .table("incidents")
+            .select("id, org_id, chain_id, ioc_hashes")
+            .eq("id", incident_id)
+            .eq("org_id", ctx["org_id"])
+            .limit(1)
+            .execute()
+        )
+        if not base_res.data:
+            raise HTTPException(status_code=404, detail={"error": 1, "message": "Incident not found"})
+        base = base_res.data[0]
+
+        related_by_id: Dict[int, Dict[str, Any]] = {}
+
+        chain_id = base.get("chain_id")
+        if chain_id:
+            chain_res = (
+                _sb()
+                .table("incidents")
+                .select("*")
+                .eq("org_id", ctx["org_id"])
+                .eq("chain_id", chain_id)
+                .neq("id", incident_id)
+                .order("timestamp", desc=True)
+                .execute()
+            )
+            for row in (chain_res.data or []):
+                row["_related_reason"] = "same_attack_chain"
+                related_by_id[row["id"]] = row
+
+        ioc_hashes = base.get("ioc_hashes") or []
+        if ioc_hashes:
+            ioc_res = (
+                _sb()
+                .table("incidents")
+                .select("*")
+                .eq("org_id", ctx["org_id"])
+                .neq("id", incident_id)
+                .overlaps("ioc_hashes", ioc_hashes)
+                .order("timestamp", desc=True)
+                .execute()
+            )
+            for row in (ioc_res.data or []):
+                # Same-chain match already wins if both apply — don't overwrite its reason.
+                if row["id"] not in related_by_id:
+                    row["_related_reason"] = "shared_file_hash"
+                    related_by_id[row["id"]] = row
+
+        related = sorted(related_by_id.values(), key=lambda r: r.get("timestamp") or "", reverse=True)
+        return {"error": 0, "related": related}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail={"error": 1, "message": str(exc)})
+
+
+# ---------------------------------------------------------------------------
+# GET /api/admin/incidents/{incident_id}/screenshot  —  Attack Vision: a
+# signed URL (5 min expiry) for the screenshot captured at block-time.
+# Never returns a public URL — the 'attack-vision' bucket is private;
+# the frontend fetches a fresh signed URL each time it opens this tab
+# rather than caching one.
+# ---------------------------------------------------------------------------
+
+@router.get("/admin/incidents/{incident_id}/screenshot")
+def admin_incident_screenshot(incident_id: int, user=Depends(verify_supabase_jwt)):
+    ctx = _require_admin(user)
+    try:
+        inc_res = (
+            _sb()
+            .table("incidents")
+            .select("id, org_id, screenshot_attachment_id")
+            .eq("id", incident_id)
+            .eq("org_id", ctx["org_id"])
+            .limit(1)
+            .execute()
+        )
+        if not inc_res.data:
+            raise HTTPException(status_code=404, detail={"error": 1, "message": "Incident not found"})
+        capture_id = inc_res.data[0].get("screenshot_attachment_id")
+        if not capture_id:
+            return {"error": 0, "url": None}
+
+        shot_res = (
+            _sb()
+            .table("incident_screenshots")
+            .select("storage_path")
+            .eq("capture_id", capture_id)
+            .limit(1)
+            .execute()
+        )
+        if not shot_res.data:
+            return {"error": 0, "url": None}
+        storage_path = shot_res.data[0]["storage_path"]
+
+        signed = _sb().storage.from_("attack-vision").create_signed_url(storage_path, 300)
+        url = (signed or {}).get("signedURL") or (signed or {}).get("signedUrl")
+        return {"error": 0, "url": url}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail={"error": 1, "message": str(exc)})
+
+
+# ---------------------------------------------------------------------------
 # GET /api/admin/team  —  team members with their incident counts
 # ---------------------------------------------------------------------------
 
