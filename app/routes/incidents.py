@@ -68,6 +68,27 @@ def _get_org_id_by_email_domain(user_email: str) -> Optional[str]:
     return str(org["id"])
 
 
+def _extract_ioc_hashes(extra: Optional[Dict[str, Any]]) -> List[str]:
+    """
+    Pulls SHA-256 IOC hashes out of extra.attackTrace[].details.iocHash
+    (set by the extension's background.js download listener — see
+    qualbit_user_side_22's utils/attack-timeline.js) so "Related Attacks"
+    can index/query them directly instead of scanning the full attackTrace
+    JSONB blob on every request. See migrations/003_attack_graph.sql.
+    """
+    if not extra:
+        return []
+    trace = extra.get("attackTrace") or []
+    hashes: List[str] = []
+    for ev in trace:
+        if not isinstance(ev, dict):
+            continue
+        h = (ev.get("details") or {}).get("iocHash")
+        if h and h not in hashes:
+            hashes.append(h)
+    return hashes
+
+
 def _build_base_row(
     user_id: str,
     user_email: str,
@@ -106,6 +127,19 @@ def _build_base_row(
         row["org_id"] = org_id
     if extra:
         row["extra"] = extra
+        # Attack Graph / Attack Vision — promoted out of the extra blob into
+        # real indexed columns (migrations/003_attack_graph.sql). The full
+        # detail stays in `extra` too; these are query-speed
+        # denormalizations, not a replacement for it. Guarded so incidents
+        # without this data (every existing incident type, and any future
+        # one that never attaches a trace) are completely unaffected.
+        if extra.get("chainId"):
+            row["chain_id"] = extra["chainId"]
+        if extra.get("screenshotAttachmentId"):
+            row["screenshot_attachment_id"] = extra["screenshotAttachmentId"]
+        ioc_hashes = _extract_ioc_hashes(extra)
+        if ioc_hashes:
+            row["ioc_hashes"] = ioc_hashes
     if extensions:
         row["extensions"] = extensions
     return row
