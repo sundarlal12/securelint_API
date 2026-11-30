@@ -22,21 +22,44 @@ def _sb():
 
 def _to_iso(value: Optional[str], end_of_day: bool = False) -> Optional[str]:
     """
-    Always extracts only the date part (YYYY-MM-DD) from whatever is supplied,
-    then returns start-of-day (00:00:00) or end-of-day (23:59:59) accordingly.
+    Normalizes a start_time/end_time query param to a UTC ISO instant.
 
-    Accepts:
-      - date-only           2026-05-16
-      - full ISO datetime   2026-05-16T13:51:00.000Z  → date part 2026-05-16
-      - URL-decoded form    2026-05-16T00%3A00%3A00.000Z (caller should decode first,
-                            but we handle the T-split safely either way)
+    Two input shapes, handled differently — this distinction is the whole
+    point of this function, and getting it wrong previously caused a real
+    bug: a caller that already sends a precise, timezone-correct instant
+    (every admin-dashboard date-range filter does, computed client-side from
+    the viewer's own local day boundaries) had that precision silently
+    discarded and re-derived from the UTC calendar date of the instant —
+    e.g. 2026-11-30T18:29:59.999Z (end of Nov 30 in IST, UTC+5:30) was
+    rewritten to 2026-11-30T23:59:59.999Z (end of Nov 30 in UTC), letting
+    rows up to 5.5 hours later than intended leak into the "to" filter, or
+    excluding rows up to 5.5 hours earlier than intended from the "from"
+    filter, depending on the viewer's UTC offset and time of day. Confirmed
+    live: an incident created 2026-12-01T04:21 IST (= 2026-11-30T22:51 UTC)
+    was returned by a query whose caller-intended cutoff was
+    2026-11-30T18:29:59.999Z UTC — four hours earlier than the row's actual
+    timestamp.
+
+      - Full timestamp (contains "T", e.g. 2026-05-16T13:51:00.000Z):
+        used EXACTLY as given — no reinterpretation. end_of_day is ignored;
+        the caller already encoded the boundary it wants.
+      - Date-only (e.g. 2026-05-16, no time information at all): there is
+        no precise instant to preserve, so this is where start-of-day
+        (00:00:00) / end-of-day (23:59:59.999), in UTC, is the only
+        reasonable interpretation — unchanged from before.
     """
     if not value:
         return None
-    # Extract date portion only (everything before "T")
-    date_part = value.split("T")[0].strip()
+    value = value.strip()
+    if "T" in value:
+        # Caller already supplied a precise instant — validate, don't rewrite it.
+        try:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return value
+        except ValueError:
+            return value  # pass through unchanged if unparseable
     try:
-        d = datetime.strptime(date_part, "%Y-%m-%d")
+        d = datetime.strptime(value, "%Y-%m-%d")
         if end_of_day:
             d = d.replace(hour=23, minute=59, second=59, microsecond=999000)
         return d.strftime("%Y-%m-%dT%H:%M:%S.000Z")
