@@ -217,19 +217,41 @@ def _resolve_filter(type_val: Optional[str], severity_type_val: Optional[str]):
 
 def _fetch_org_incidents(org_id: str, type_filter: Optional[str] = None) -> list:
     """
-    Fetch all incidents for the org, sorted newest first.
+    Fetch ALL incidents for the org, sorted newest first.
     type_filter: exact match on the incidents.type column (optional).
+
+    Paginates explicitly in batches rather than relying on a single
+    .execute() call's implicit row cap (PostgREST's own default max-rows,
+    commonly 1000) — confirmed live: once one org member's single-day
+    testing volume alone exceeded 1000 rows, this function (used by
+    /admin/dashboard, /admin/team, /admin/charts, /admin/risk-score, and
+    7 other endpoints) silently returned only the newest ~1000 rows to
+    EVERY caller, with every other member's older activity truncated out
+    with no error or indication. Confirmed: /admin/team showed
+    total_incidents: 0 for two employees who actually had 123 and 175 rows
+    each, simply because their (older) rows fell outside the newest-1000
+    window a single recent member's volume had filled entirely.
     """
-    q = (
-        _sb()
-        .table("incidents")
-        .select("*")
-        .eq("org_id", org_id)
-        .order("timestamp", desc=True)
-    )
-    if type_filter:
-        q = q.eq("type", type_filter)
-    return q.execute().data or []
+    BATCH = 1000
+    all_rows: list = []
+    offset = 0
+    while True:
+        q = (
+            _sb()
+            .table("incidents")
+            .select("*")
+            .eq("org_id", org_id)
+            .order("timestamp", desc=True)
+            .range(offset, offset + BATCH - 1)
+        )
+        if type_filter:
+            q = q.eq("type", type_filter)
+        batch = q.execute().data or []
+        all_rows.extend(batch)
+        if len(batch) < BATCH:
+            break
+        offset += BATCH
+    return all_rows
 
 
 def _filter_by_type(incidents: list, type_val: Optional[str]) -> list:
