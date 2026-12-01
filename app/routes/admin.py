@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 import os
 import json as _json
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
@@ -238,29 +239,43 @@ def _fetch_org_incidents(org_id: str, type_filter: Optional[str] = None) -> list
     window a single recent member's volume had filled entirely.
     """
     BATCH = 1000
-    all_rows: list = []
-    offset = 0
-    # One client reused across every page of this fetch — each page used to open
-    # its own Supabase client (a brand-new TLS connection with no keep-alive reuse
-    # between pages), which on a 13k+ row org meant ~14 full handshakes back-to-back
-    # and was the main reason /admin/dashboard and /admin/charts took 20-30s+.
+    # One client, reused for every query below (the pagination pages included) —
+    # httpx.Client pools/reuses its connections across threads, so this also
+    # makes the concurrent page fetch below share one connection pool instead of
+    # each page opening its own.
     sb = _sb()
-    while True:
-        q = (
-            sb
-            .table("incidents")
-            .select("*")
-            .eq("org_id", org_id)
-            .order("timestamp", desc=True)
-            .range(offset, offset + BATCH - 1)
-        )
+
+    def _filtered(q):
+        q = q.eq("org_id", org_id)
         if type_filter:
             q = q.eq("type", type_filter)
-        batch = q.execute().data or []
-        all_rows.extend(batch)
-        if len(batch) < BATCH:
-            break
-        offset += BATCH
+        return q
+
+    # A dashboard/charts load on a 13k+ row org used to take 20-30s+ because
+    # this function fetched every 1000-row page one after another, each page
+    # its own ~1-2s network round trip to Supabase. Getting the row count
+    # first (one cheap call) lets every page after that be requested
+    # concurrently instead of waited on in sequence.
+    count_res = _filtered(sb.table("incidents").select("id", count="exact")).limit(1).execute()
+    total = count_res.count or 0
+    if total == 0:
+        return []
+
+    offsets = list(range(0, total, BATCH))
+
+    def _fetch_page(offset: int) -> list:
+        q = _filtered(sb.table("incidents").select("*")).order("timestamp", desc=True)
+        return q.range(offset, offset + BATCH - 1).execute().data or []
+
+    if len(offsets) == 1:
+        return _fetch_page(0)
+
+    with ThreadPoolExecutor(max_workers=min(len(offsets), 8)) as pool:
+        pages = list(pool.map(_fetch_page, offsets))
+
+    all_rows: list = []
+    for page in pages:
+        all_rows.extend(page)
     return all_rows
 
 
