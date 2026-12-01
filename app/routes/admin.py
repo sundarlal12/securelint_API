@@ -80,9 +80,14 @@ def _require_admin(user: dict) -> dict:
     if not user_id:
         raise HTTPException(status_code=401, detail={"error": 1, "message": "Invalid token"})
 
+    # One client for both checks below — still fresh for this request (we never
+    # hold it past this function), just not re-created per query, which was
+    # forcing a brand-new TLS handshake to Supabase for every single query.
+    sb = _sb()
+
     # Check enterprise plan
     sub_res = (
-        _sb()
+        sb
         .table("user_subscriptions")
         .select("plan_id, status")
         .eq("user_id", user_id)
@@ -97,7 +102,7 @@ def _require_admin(user: dict) -> dict:
 
     # Check admin/owner role
     org_res = (
-        _sb()
+        sb
         .table("organization_members")
         .select("org_id, role")
         .eq("user_id", user_id)
@@ -235,9 +240,14 @@ def _fetch_org_incidents(org_id: str, type_filter: Optional[str] = None) -> list
     BATCH = 1000
     all_rows: list = []
     offset = 0
+    # One client reused across every page of this fetch — each page used to open
+    # its own Supabase client (a brand-new TLS connection with no keep-alive reuse
+    # between pages), which on a 13k+ row org meant ~14 full handshakes back-to-back
+    # and was the main reason /admin/dashboard and /admin/charts took 20-30s+.
+    sb = _sb()
     while True:
         q = (
-            _sb()
+            sb
             .table("incidents")
             .select("*")
             .eq("org_id", org_id)
