@@ -854,6 +854,11 @@ class AdminSettingsUpdate(BaseModel):
     auto_mask_editor: Optional[bool] = None
     global_masking_status: Optional[bool] = None
     enterprise_data_collection: Optional[bool] = None
+    # Attack Graph — redacts url/referrerUrl on every traced event before it
+    # leaves the device; defaults True in the extension when this column is
+    # absent/null (see background.js's applyApiSettings), so an explicit
+    # False here is what actually turns URLs ON for an org.
+    hide_attack_urls: Optional[bool] = None
     email_dlp_enabled: Optional[bool] = None
     # Masking
     masking_style: Optional[str] = None
@@ -1826,6 +1831,7 @@ class OrgSettingsBulkUpdate(BaseModel):
     auto_mask_editor: Optional[bool] = None
     global_masking_status: Optional[bool] = None
     enterprise_data_collection: Optional[bool] = None
+    hide_attack_urls: Optional[bool] = None
     email_dlp_enabled: Optional[bool] = None
     masking_style: Optional[str] = None
     preserve_context: Optional[bool] = None
