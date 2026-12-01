@@ -270,7 +270,15 @@ def _fetch_org_incidents(org_id: str, type_filter: Optional[str] = None) -> list
     if len(offsets) == 1:
         return _fetch_page(0)
 
-    with ThreadPoolExecutor(max_workers=min(len(offsets), 8)) as pool:
+    # Capped low on purpose: firing many of these concurrently piles
+    # concurrent heavy sorts onto Postgres (no index currently backs
+    # org_id + timestamp ordering) and was observed live to make Postgres
+    # cancel queries with "statement timeout" (57014) under real load —
+    # several dashboard tabs/users hitting this at once, exactly what
+    # triggered the 500s. The real fix is an index on
+    # incidents(org_id, timestamp desc); until that's added, keep
+    # concurrency modest rather than amplifying the DB load.
+    with ThreadPoolExecutor(max_workers=min(len(offsets), 3)) as pool:
         pages = list(pool.map(_fetch_page, offsets))
 
     all_rows: list = []
@@ -299,7 +307,10 @@ def admin_dashboard(user=Depends(verify_supabase_jwt)):
     ctx = _require_admin(user)
     org_id = ctx["org_id"]
 
-    incidents = _fetch_org_incidents(org_id)
+    try:
+        incidents = _fetch_org_incidents(org_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail={"error": 1, "message": str(exc)})
 
     # Team members count
     members_res = (
